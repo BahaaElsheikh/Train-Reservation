@@ -34,69 +34,104 @@ public class TripSearchService
         var targetDate = travelDate.Date;
         var nextDate = targetDate.AddDays(1);
 
-        // Load candidate trips that have schedules for both stations on the route
-        var trips = await _db.TrainTrips
-            .Include(t => t.Train).ThenInclude(tr => tr.Carriages).ThenInclude(c => c.Seats)
-            .Include(t => t.Route)
-            .Include(t => t.Schedules).ThenInclude(s => s.Station)
-            .Include(t => t.SeatReservations.Where(r => r.Status == ReservationStatus.Active))
-            .Where(t => t.Status != TripStatus.Cancelled && t.Status != TripStatus.Completed)
-            .Where(t => t.Schedules.Any(s => s.StationId == sourceStationId && s.DepartureDateTime.HasValue && s.DepartureDateTime.Value >= targetDate && s.DepartureDateTime.Value < nextDate))
-            .Where(t => t.Schedules.Any(s => s.StationId == destinationStationId))
+        // Step 1: Fast indexed projection joining source & destination TripSchedules in correct direction
+        var candidates = await (
+            from src in _db.TripSchedules.AsNoTracking()
+            join dst in _db.TripSchedules.AsNoTracking() on src.TrainTripId equals dst.TrainTripId
+            where src.StationId == sourceStationId
+               && dst.StationId == destinationStationId
+               && src.Sequence < dst.Sequence
+               && src.DepartureDateTime.HasValue
+               && src.DepartureDateTime.Value >= targetDate
+               && src.DepartureDateTime.Value < nextDate
+               && src.TrainTrip.Status != TripStatus.Cancelled
+               && src.TrainTrip.Status != TripStatus.Completed
+            select new
+            {
+                src.TrainTripId,
+                src.TrainTrip.TrainId,
+                src.TrainTrip.Train.TrainNumber,
+                TrainName = src.TrainTrip.Train.Name,
+                RouteCode = src.TrainTrip.Route.Code,
+                RouteName = src.TrainTrip.Route.Name,
+                SourceStationName = src.Station.Name,
+                DestinationStationName = dst.Station.Name,
+                SourceSequence = src.Sequence,
+                DestinationSequence = dst.Sequence,
+                DepartureTime = src.DepartureDateTime!.Value,
+                ArrivalTime = dst.ArrivalDateTime,
+                JourneyDistanceKm = dst.CumulativeDistanceKm - src.CumulativeDistanceKm,
+                src.TrainTrip.Status
+            })
+            .Take(500)
             .ToListAsync(ct);
 
-        var results = new List<TripSearchResultDto>();
+        if (candidates.Count == 0)
+            return new List<TripSearchResultDto>();
 
-        foreach (var trip in trips)
+        var trainIds = candidates.Select(c => c.TrainId).Distinct().ToList();
+        var tripIds = candidates.Select(c => c.TrainTripId).Distinct().ToList();
+
+        // Step 2: Count total active seats per matched TrainId in SQL
+        var totalSeatsByTrain = await _db.Seats
+            .AsNoTracking()
+            .Where(s => s.IsActive && trainIds.Contains(s.Carriage.TrainId))
+            .GroupBy(s => s.Carriage.TrainId)
+            .Select(g => new { TrainId = g.Key, TotalSeats = g.Count() })
+            .ToDictionaryAsync(x => x.TrainId, x => x.TotalSeats, ct);
+
+        // Step 3: Fetch only active reservations for the matched trip IDs
+        var activeReservations = await _db.SeatReservations
+            .AsNoTracking()
+            .Where(r => tripIds.Contains(r.TrainTripId) && r.Status == ReservationStatus.Active)
+            .Select(r => new { r.TrainTripId, r.SeatId, r.StartSequence, r.EndSequence })
+            .ToListAsync(ct);
+
+        var reservationsByTrip = activeReservations
+            .GroupBy(r => r.TrainTripId)
+            .ToDictionary(g => g.Key, g => g.ToList());
+
+        var results = new List<TripSearchResultDto>(candidates.Count);
+
+        foreach (var c in candidates)
         {
-            var srcSchedule = trip.Schedules.FirstOrDefault(s => s.StationId == sourceStationId);
-            var dstSchedule = trip.Schedules.FirstOrDefault(s => s.StationId == destinationStationId);
-            if (srcSchedule is null || dstSchedule is null || !srcSchedule.DepartureDateTime.HasValue)
-                continue;
+            var totalSeats = totalSeatsByTrain.GetValueOrDefault(c.TrainId, 0);
+            var reservedCount = 0;
 
-            // Enforce correct route direction
-            if (srcSchedule.Sequence >= dstSchedule.Sequence)
-                continue;
+            if (reservationsByTrip.TryGetValue(c.TrainTripId, out var tripRes))
+            {
+                reservedCount = tripRes
+                    .Where(r => SegmentOverlapRules.IntervalsOverlap(r.StartSequence, r.EndSequence, c.SourceSequence, c.DestinationSequence))
+                    .Select(r => r.SeatId)
+                    .Distinct()
+                    .Count();
+            }
 
-            var allActiveSeats = trip.Train.Carriages
-                .SelectMany(c => c.Seats)
-                .Where(s => s.IsActive)
-                .ToList();
-
-            var unavailableSeatIds = trip.SeatReservations
-                .Where(r => r.Status == ReservationStatus.Active &&
-                            SegmentOverlapRules.IntervalsOverlap(r.StartSequence, r.EndSequence, srcSchedule.Sequence, dstSchedule.Sequence))
-                .Select(r => r.SeatId)
-                .ToHashSet();
-
-            var availableCount = allActiveSeats.Count(s => !unavailableSeatIds.Contains(s.Id));
+            var availableCount = totalSeats - reservedCount;
             if (availableCount < seatCount)
                 continue;
 
-            var journeyDistance = dstSchedule.CumulativeDistanceKm - srcSchedule.CumulativeDistanceKm;
-            var price = PricingRules.CalculateTicketPrice(journeyDistance, _settings.PricePerKm);
-            var departureTime = srcSchedule.DepartureDateTime.Value;
-            var arrivalTime = dstSchedule.ArrivalDateTime;
+            var price = PricingRules.CalculateTicketPrice(c.JourneyDistanceKm, _settings.PricePerKm);
 
             results.Add(new TripSearchResultDto(
-                trip.Id,
-                trip.Train.TrainNumber,
-                trip.Train.Name,
-                trip.Route.Code,
-                trip.Route.Name,
-                srcSchedule.StationId,
-                srcSchedule.Station.Name,
-                dstSchedule.StationId,
-                dstSchedule.Station.Name,
-                srcSchedule.Sequence,
-                dstSchedule.Sequence,
-                departureTime,
-                arrivalTime,
-                (arrivalTime - departureTime).TotalMinutes,
-                journeyDistance,
+                c.TrainTripId,
+                c.TrainNumber,
+                c.TrainName,
+                c.RouteCode,
+                c.RouteName,
+                sourceStationId,
+                c.SourceStationName,
+                destinationStationId,
+                c.DestinationStationName,
+                c.SourceSequence,
+                c.DestinationSequence,
+                c.DepartureTime,
+                c.ArrivalTime,
+                (c.ArrivalTime - c.DepartureTime).TotalMinutes,
+                c.JourneyDistanceKm,
                 price,
                 availableCount,
-                trip.Status));
+                c.Status));
         }
 
         return results;

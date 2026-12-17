@@ -7,7 +7,9 @@ Write-Host "=== RailOpt One-Click Setup & Launcher ===" -ForegroundColor Cyan
 
 # 1. Check .NET 10 SDK
 Write-Host "`n[1/6] Checking .NET 10 SDK..." -ForegroundColor Yellow
+$ErrorActionPreference = "Continue"
 $sdks = & dotnet --list-sdks 2>$null
+$ErrorActionPreference = "Stop"
 if (-not ($sdks -match "^10\.")) {
     Write-Host ".NET 10 SDK not found. Attempting installation via winget..." -ForegroundColor DarkYellow
     if (Get-Command winget -ErrorAction SilentlyContinue) {
@@ -21,8 +23,11 @@ if (-not ($sdks -match "^10\.")) {
 
 # 2. Check dotnet-ef tool
 Write-Host "`n[2/6] Checking dotnet-ef CLI tool..." -ForegroundColor Yellow
+$ErrorActionPreference = "Continue"
 $efVersion = & dotnet ef --version 2>$null
-if ($LASTEXITCODE -ne 0) {
+$efExit = $LASTEXITCODE
+$ErrorActionPreference = "Stop"
+if ($efExit -ne 0) {
     Write-Host "Installing dotnet-ef globally..." -ForegroundColor DarkYellow
     dotnet tool install --global dotnet-ef
 } else {
@@ -45,10 +50,18 @@ if ($null -eq $sqlService) {
 # 4. Configure local development User Secrets if missing
 Write-Host "`n[4/6] Checking development seed credentials (User Secrets)..." -ForegroundColor Yellow
 $webProj = Join-Path $RootDir "src\RailOpt.Web\RailOpt.Web.csproj"
-$secretsList = & dotnet user-secrets list --project $webProj 2>$null
-if ($LASTEXITCODE -ne 0 -or -not ($secretsList -match "Seed:AdminEmail")) {
-    Write-Host "Initializing local User Secrets for development Admin & Demo Customer..." -ForegroundColor DarkYellow
+$hasUserSecretsId = Select-String -Path $webProj -Pattern "UserSecretsId" -Quiet
+if (-not $hasUserSecretsId) {
     dotnet user-secrets init --project $webProj | Out-Null
+}
+
+$ErrorActionPreference = "Continue"
+$secretsList = & dotnet user-secrets list --project $webProj 2>$null
+$secretsExit = $LASTEXITCODE
+$ErrorActionPreference = "Stop"
+
+if ($secretsExit -ne 0 -or -not ($secretsList -match "Seed:AdminEmail")) {
+    Write-Host "Configuring local User Secrets for development Admin & Demo Customer..." -ForegroundColor DarkYellow
     $adminPass = Read-Host "Enter a development Admin password (min 8 chars, upper, lower, digit, symbol) [Press Enter for default: RailOpt@Admin2026!]"
     if ([string]::IsNullOrWhiteSpace($adminPass)) { $adminPass = "RailOpt@Admin2026!" }
     dotnet user-secrets set "Seed:AdminEmail" "admin@railopt.local" --project $webProj | Out-Null

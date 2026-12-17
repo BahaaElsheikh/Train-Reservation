@@ -25,6 +25,9 @@ TestResults/
 logs/
 *.log
 
+# Generated bulk datasets
+data/
+
 # OS files
 Thumbs.db
 .DS_Store

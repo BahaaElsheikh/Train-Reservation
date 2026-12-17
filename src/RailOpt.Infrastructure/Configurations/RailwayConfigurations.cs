@@ -123,6 +123,7 @@ public class TripScheduleConfiguration : IEntityTypeConfiguration<TripSchedule>
     {
         builder.Property(s => s.CumulativeDistanceKm).HasPrecision(10, 2);
         builder.HasIndex(s => new { s.TrainTripId, s.Sequence }).IsUnique();
+        builder.HasIndex(s => new { s.StationId, s.DepartureDateTime });
 
         builder.HasOne(s => s.TrainTrip)
             .WithMany(t => t.Schedules)
