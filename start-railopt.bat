@@ -1,4 +1,4 @@
-@echo off
+ -@echo off
 title RailOpt - Full Stack Launcher
 cd /d "%~dp0"
 
@@ -20,7 +20,7 @@ echo [2/5] Checking Backend User Secrets...
 findstr /C:"UserSecretsId" "src\RailOpt.Web\RailOpt.Web.csproj" >nul 2>&1
 if %ERRORLEVEL% neq 0 (
     dotnet user-secrets init --project src\RailOpt.Web\RailOpt.Web.csproj >nul
-    dotnet user-secrets set "Seed:AdminEmail" "admin@railopt.local" --project src\RailOpt.Web\RailOpt.Web.csproj >nul
+    dotnet ruser-secrets set "Seed:AdminEmail" "admin@railopt.local" --project src\RailOpt.Web\RailOpt.Web.csproj >nul
     dotnet user-secrets set "Seed:AdminPassword" "RailOpt@Admin2026!" --project src\RailOpt.Web\RailOpt.Web.csproj >nul
     dotnet user-secrets set "Seed:CustomerEmail" "customer@railopt.local" --project src\RailOpt.Web\RailOpt.Web.csproj >nul
     dotnet user-secrets set "Seed:CustomerPassword" "RailOpt@User2026!" --project src\RailOpt.Web\RailOpt.Web.csproj >nul
