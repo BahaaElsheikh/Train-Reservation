@@ -85,7 +85,22 @@ dotnet ef database update --project src/RailOpt.Infrastructure --startup-project
 if ($LASTEXITCODE -ne 0) { throw "EF Core database migration failed." }
 Write-Host "OK: Build and database migration succeeded." -ForegroundColor Green
 
-# 6. Run RailOpt.Web
-Write-Host "`n[6/6] Starting RailOpt Web Application..." -ForegroundColor Cyan
-Write-Host "Press Ctrl+C to stop the server." -ForegroundColor Gray
+# 6. Install React dependencies if needed & launch Frontend + Backend
+$clientDir = Join-Path $RootDir "frontend\railopt-client"
+if (Test-Path $clientDir) {
+    if (-not (Test-Path (Join-Path $clientDir "node_modules"))) {
+        Write-Host "`nInstalling React frontend dependencies..." -ForegroundColor Yellow
+        Push-Location $clientDir
+        npm install
+        Pop-Location
+    }
+    Write-Host "`n[6/6] Starting React Frontend (http://localhost:5173) and ASP.NET Core Backend (https://localhost:7093)..." -ForegroundColor Cyan
+    Start-Process powershell -ArgumentList "-NoExit", "-Command", "Set-Location '$clientDir'; npm run dev"
+    Start-Sleep -Seconds 2
+    Start-Process "http://localhost:5173"
+} else {
+    Write-Host "`n[6/6] Starting RailOpt Web Application..." -ForegroundColor Cyan
+}
+
+Write-Host "Press Ctrl+C to stop the backend server." -ForegroundColor Gray
 dotnet run --project src/RailOpt.Web --no-build --launch-profile https

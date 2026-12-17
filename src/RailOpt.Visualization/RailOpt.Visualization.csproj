@@ -3,6 +3,7 @@
   <ItemGroup>
     <ProjectReference Include="..\RailOpt.Domain\RailOpt.Domain.csproj" />
     <ProjectReference Include="..\RailOpt.Application\RailOpt.Application.csproj" />
+    <ProjectReference Include="..\RailOpt.Analysis\RailOpt.Analysis.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

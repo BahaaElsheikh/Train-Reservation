@@ -27,13 +27,15 @@ public class RailwayAdminService
     public Task<Station?> GetStationByIdAsync(int id, CancellationToken ct = default) =>
         _db.Stations.FirstOrDefaultAsync(s => s.Id == id, ct);
 
-    public async Task<Station> CreateStationAsync(string name, string code, string city, bool isActive, CancellationToken ct = default)
+    public async Task<Station> CreateStationAsync(string name, string code, string city, bool isActive, double? latitude = null, double? longitude = null, CancellationToken ct = default)
     {
         var station = new Station
         {
             Name = name.Trim(),
             Code = code.Trim().ToUpperInvariant(),
             City = city.Trim(),
+            Latitude = latitude,
+            Longitude = longitude,
             IsActive = isActive
         };
         _db.Stations.Add(station);
@@ -41,13 +43,15 @@ public class RailwayAdminService
         return station;
     }
 
-    public async Task UpdateStationAsync(int id, string name, string code, string city, bool isActive, CancellationToken ct = default)
+    public async Task UpdateStationAsync(int id, string name, string code, string city, bool isActive, double? latitude = null, double? longitude = null, CancellationToken ct = default)
     {
         var station = await _db.Stations.FirstOrDefaultAsync(s => s.Id == id, ct)
             ?? throw new DomainException("Station not found.");
         station.Name = name.Trim();
         station.Code = code.Trim().ToUpperInvariant();
         station.City = city.Trim();
+        station.Latitude = latitude;
+        station.Longitude = longitude;
         station.IsActive = isActive;
         await _db.SaveChangesAsync(ct);
     }

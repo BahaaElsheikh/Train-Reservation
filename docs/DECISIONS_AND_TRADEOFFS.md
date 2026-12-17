@@ -1,20 +1,19 @@
 # Decisions and Tradeoffs
 
 ## 1. Single `ApplicationUser` Entity for Customers and Admins
-- **Context**: ASP.NET Core Identity provides `IdentityUser`. The spec requires Customer and Admin roles without duplicating a separate Customer entity.
-- **Decision**: Extend `IdentityUser` as `ApplicationUser` with `FullName` and normalized `PhoneNumber`, using ASP.NET Core Identity Roles (`Customer`, `Admin`).
-- **Reason**: Avoids dual-table sync issues and adheres to spec Section 19.
-- **Consequences**: `Booking.CustomerId` and `Ticket.CustomerId` reference `ApplicationUser.Id` (`string`).
-- **Date**: 2026-12-16
+- **Decision**: Extend `IdentityUser` as `ApplicationUser` with `FullName`, using ASP.NET Core Identity Roles (`Customer`, `Admin`). (2026-12-16)
 
 ## 2. SQL Server Concurrency Strategy (`sp_getapplock` + Transaction)
-- **Context**: Segment-based seat reservations require preventing two concurrent transactions from booking overlapping `[StartSequence, EndSequence)` intervals on the same `(TrainTripId, SeatId)`. RowVersion alone cannot prevent phantom overlapping inserts.
-- **Decision**: Use a SQL Server database transaction with `IsolationLevel.ReadCommitted` combined with `sp_getapplock` keyed on `TrainTrip_{TrainTripId}` (acquired exclusively within the transaction), plus revalidating availability inside the transaction before inserting `SeatReservation` rows.
-- **Alternatives Considered**: `Serializable` isolation (higher deadlock risk on range scans) or C# `SemaphoreSlim` (does not work across multiple web instances).
-- **Reason**: `sp_getapplock` with `@LockOwner = 'Transaction'` serializes seat allocation per `TrainTripId` at the SQL Server level without locking unrelated trips or causing index-range deadlocks.
-- **Date**: 2026-12-16
+- **Decision**: Serialize seat allocation per `TrainTripId` using SQL Server `sp_getapplock` (`@LockOwner = 'Transaction'`) inside an EF Core transaction. (2026-12-16)
 
-## 3. LocalDB (`(localdb)\MSSQLLocalDB`) for Development & Integration Tests
-- **Context**: Concurrency and migration tests require real SQL Server behavior rather than EF Core InMemory.
-- **Decision**: Configure `(localdb)\MSSQLLocalDB` as the default development and integration-test database server, with `appsettings.json` overridable for SQLEXPRESS or full SQL Server.
-- **Date**: 2026-12-16
+## 3. SQL Server Express (`.\SQLEXPRESS`) Default Connection
+- **Decision**: Use `.\SQLEXPRESS` because LocalDB on the host failed with logon trigger `17892`. (2026-12-16)
+
+## 4. Adapting `RailOpt.Web` In-Place as JSON Web API Host
+- **Context**: Migrating the UI to React (`frontend/railopt-client`) while preserving existing EF Core migrations, User Secrets, and startup scripts.
+- **Decision**: Add REST API controllers under `src/RailOpt.Web/Controllers/Api/` with cookie auth returning `401`/`403` JSON for `/api/*` and CORS enabled for `http://localhost:5173`, rather than creating a redundant second web host project.
+- **Date**: 2026-12-17
+
+## 5. `RailOpt.Application` & `RailOpt.Visualization` Referencing `RailOpt.Analysis`
+- **Decision**: Allow `Application` and `Visualization` to reference the independent `RailOpt.Analysis` library so custom sorting and trace event generation stay in services rather than controllers. `RailOpt.Analysis` remains 100% independent with zero project references.
+- **Date**: 2026-12-17

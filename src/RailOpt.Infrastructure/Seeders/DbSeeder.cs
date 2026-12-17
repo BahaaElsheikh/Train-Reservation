@@ -40,6 +40,33 @@ public static class DbSeeder
         }
 
         await SeedRailwayDataAsync(context, userManager, configuration, settings, isDevelopment);
+        await BackfillStationCoordinatesAsync(context);
+    }
+
+    private static async Task BackfillStationCoordinatesAsync(RailOptDbContext context)
+    {
+        var stationsWithoutCoords = await context.Stations
+            .Where(s => s.Latitude == null || s.Longitude == null)
+            .ToListAsync();
+
+        if (stationsWithoutCoords.Count == 0)
+            return;
+
+        var updated = false;
+        foreach (var station in stationsWithoutCoords)
+        {
+            if (EgyptStationCoordinates.ByCode.TryGetValue(station.Code, out var coords))
+            {
+                station.Latitude = coords.Lat;
+                station.Longitude = coords.Lng;
+                updated = true;
+            }
+        }
+
+        if (updated)
+        {
+            await context.SaveChangesAsync();
+        }
     }
 
     private static async Task EnsureRoleAsync(RoleManager<IdentityRole> roleManager, string roleName)

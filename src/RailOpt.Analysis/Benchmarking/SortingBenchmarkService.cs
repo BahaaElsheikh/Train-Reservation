@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using RailOpt.Analysis.DatasetGeneration;
+using RailOpt.Analysis.Selection;
 using RailOpt.Analysis.Sorting;
 
 namespace RailOpt.Analysis.Benchmarking;
@@ -13,7 +14,19 @@ public record BenchmarkResultDto(
     double MinMs,
     double MaxMs,
     double StdDevMs,
+    long AverageAllocatedBytes,
     bool IsValidSortedOrder);
+
+public record SelectionBenchmarkDto(
+    string DatasetLabel,
+    int DatasetSize,
+    int K,
+    double QuickSelectMs,
+    double FullMergeSortMs,
+    double SpeedupRatio,
+    decimal SelectedValue,
+    decimal MedianValue,
+    bool VerifiedMatch);
 
 public sealed class SortingBenchmarkService
 {
@@ -44,12 +57,10 @@ public sealed class SortingBenchmarkService
         {
             foreach (var dist in distributions)
             {
-                // Generate dataset OUTSIDE timed section
                 var baseDataset = SyntheticDatasetGenerator.GenerateTrips(size, dist);
 
                 foreach (var algo in algorithms)
                 {
-                    // Warm-up
                     for (var w = 0; w < warmupIterations; w++)
                     {
                         var copy = new List<SyntheticTripRecord>(baseDataset);
@@ -57,20 +68,23 @@ public sealed class SortingBenchmarkService
                     }
 
                     var timesMs = new List<double>(measuredIterations);
+                    var allocBytes = new List<long>(measuredIterations);
                     var allValid = true;
 
                     for (var m = 0; m < measuredIterations; m++)
                     {
                         var copy = new List<SyntheticTripRecord>(baseDataset);
+                        var beforeBytes = GC.GetAllocatedBytesForCurrentThread();
                         var sw = Stopwatch.StartNew();
                         algo.Sort(copy, comparison);
                         sw.Stop();
+                        var afterBytes = GC.GetAllocatedBytesForCurrentThread();
+
                         timesMs.Add(sw.Elapsed.TotalMilliseconds);
+                        allocBytes.Add(Math.Max(0, afterBytes - beforeBytes));
 
                         if (!IsSorted(copy, comparison))
-                        {
                             allValid = false;
-                        }
                     }
 
                     var avg = timesMs.Average();
@@ -78,6 +92,7 @@ public sealed class SortingBenchmarkService
                     var max = timesMs.Max();
                     var variance = timesMs.Sum(t => Math.Pow(t - avg, 2)) / timesMs.Count;
                     var stdDev = Math.Sqrt(variance);
+                    var avgBytes = (long)allocBytes.Average();
 
                     results.Add(new BenchmarkResultDto(
                         algo.Name,
@@ -88,12 +103,56 @@ public sealed class SortingBenchmarkService
                         Math.Round(min, 4),
                         Math.Round(max, 4),
                         Math.Round(stdDev, 4),
+                        avgBytes,
                         allValid));
                 }
             }
         }
 
         return results;
+    }
+
+    public SelectionBenchmarkDto RunSelectionVsFullSort(int size, int k, bool useProductDataset = false)
+    {
+        var safeSize = Math.Clamp(size, 10, 100_000);
+        var safeK = Math.Clamp(k, 1, safeSize);
+
+        var values = useProductDataset
+            ? SyntheticProductDatasetGenerator.GenerateProducts(safeSize).Select(p => p.Price).ToList()
+            : SyntheticDatasetGenerator.GenerateTrips(safeSize, DataDistribution.Random).Select(t => t.TicketPrice).ToList();
+
+        var qs = new QuickSelectAlgorithm(seed: 42);
+        var mergeSort = new MergeSortAlgorithm();
+
+        // Warm-up
+        _ = qs.SelectKth(values, safeK, (a, b) => a.CompareTo(b));
+        var warmCopy = new List<decimal>(values);
+        mergeSort.Sort(warmCopy, (a, b) => a.CompareTo(b));
+
+        var swQs = Stopwatch.StartNew();
+        var kthQs = qs.SelectKth(values, safeK, (a, b) => a.CompareTo(b));
+        swQs.Stop();
+
+        var copyForSort = new List<decimal>(values);
+        var swSort = Stopwatch.StartNew();
+        mergeSort.Sort(copyForSort, (a, b) => a.CompareTo(b));
+        var kthSort = copyForSort[safeK - 1];
+        swSort.Stop();
+
+        var median = qs.FindMedian(values);
+        var qsMs = Math.Max(0.0001, swQs.Elapsed.TotalMilliseconds);
+        var sortMs = swSort.Elapsed.TotalMilliseconds;
+
+        return new SelectionBenchmarkDto(
+            DatasetLabel: useProductDataset ? "Synthetic Product Dataset (Academic)" : "Synthetic Railway Trip Dataset",
+            DatasetSize: safeSize,
+            K: safeK,
+            QuickSelectMs: Math.Round(swQs.Elapsed.TotalMilliseconds, 4),
+            FullMergeSortMs: Math.Round(sortMs, 4),
+            SpeedupRatio: Math.Round(sortMs / qsMs, 2),
+            SelectedValue: kthQs,
+            MedianValue: median,
+            VerifiedMatch: kthQs == kthSort);
     }
 
     private static bool IsSorted<T>(IReadOnlyList<T> list, Comparison<T> comparison)

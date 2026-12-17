@@ -211,4 +211,31 @@ public class BookingIntegrationTests
         Assert.Equal(2, await verifyDb.SeatReservations.CountAsync(r => r.Status == ReservationStatus.Active));
         Assert.Equal(2, await verifyDb.Tickets.CountAsync(t => t.Status == TicketStatus.Active));
     }
+
+    [Fact]
+    public async Task SortingReports_AndAnalytics_WorkAcrossAllFourCategories()
+    {
+        var (tripId, stations, custA, _) = await SetupScenarioAsync(seatCapacity: 4);
+        await using var db = CreateContext();
+        var bookingSvc = new BookingService(db, DefaultSettings);
+        await bookingSvc.ConfirmBookingAsync(custA, "Customer A", "a@test.com", "+20100000001", tripId, stations[0], stations[3], 2);
+
+        var userDir = new UserDirectory(db);
+        var reportSvc = new SortingReportService(db, userDir, DefaultSettings);
+        var analyticsSvc = new AnalyticsService(db, userDir);
+
+        foreach (var cat in SortingReportService.GetMetadata())
+        {
+            var criterion = cat.Criteria[0].Key;
+            var cmp = await reportSvc.CompareAlgorithmsAsync(cat.Category, criterion, RailOpt.Application.DTOs.SortDirection.Ascending, maxRecords: 50);
+            Assert.True(cmp.OutputsEquivalent);
+            Assert.True(cmp.MergeSort.Correctness.IsSortedOrderValid);
+            Assert.True(cmp.RandomizedQuickSort.Correctness.IsSortedOrderValid);
+        }
+
+        var overview = await analyticsSvc.GetOperationalAnalyticsAsync(topN: 5);
+        Assert.Equal(4, overview.Overview.TotalStations);
+        Assert.Equal(1, overview.Overview.ConfirmedBookings);
+        Assert.Equal(2, overview.Overview.ActiveTickets);
+    }
 }

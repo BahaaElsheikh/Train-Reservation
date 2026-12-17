@@ -96,4 +96,47 @@ public class AlgorithmTests
         Assert.Equal(8, results.Count);
         Assert.All(results, r => Assert.True(r.IsValidSortedOrder));
     }
+
+    [Fact]
+    public void KnapsackSolver_1DAnd2D_ProduceIdenticalOptimalRevenue()
+    {
+        var solver = new KnapsackSolver();
+        var products = SyntheticProductDatasetGenerator.GenerateProducts(10, seed: 55)
+            .Select(p => new KnapsackRequest(p.ProductCode, p.Weight, p.Profit))
+            .ToList();
+
+        var cmp = solver.SolveAndCompare(products, capacity: 15, includeDpTable: true);
+
+        Assert.True(cmp.ResultsMatch);
+        Assert.Equal(cmp.Standard2D.MaxRevenue, cmp.Optimized1DMaxRevenue);
+        Assert.True(cmp.Standard2D.UsedCapacity <= 15);
+    }
+
+    [Fact]
+    public void TraceableSorters_EmitEventsAndSortCorrectly()
+    {
+        var merge = new MergeSortAlgorithm();
+        var quick = new RandomizedQuickSortAlgorithm(seed: 11);
+        var data1 = new List<int> { 9, 3, 7, 1, 5, 3 };
+        var data2 = new List<int>(data1);
+
+        var e1 = merge.SortWithTrace(data1, (a, b) => a.CompareTo(b), x => x.ToString());
+        var e2 = quick.SortWithTrace(data2, (a, b) => a.CompareTo(b), x => x.ToString());
+
+        Assert.Equal([1, 3, 3, 5, 7, 9], data1);
+        Assert.Equal([1, 3, 3, 5, 7, 9], data2);
+        Assert.True(e1.Count >= 2);
+        Assert.True(e2.Count >= 2);
+    }
+
+    [Fact]
+    public void SelectionVsFullSort_MatchesExactKthElement()
+    {
+        var benchmark = new SortingBenchmarkService();
+        var res = benchmark.RunSelectionVsFullSort(size: 500, k: 25, useProductDataset: true);
+
+        Assert.True(res.VerifiedMatch);
+        Assert.Equal(500, res.DatasetSize);
+        Assert.Equal(25, res.K);
+    }
 }
