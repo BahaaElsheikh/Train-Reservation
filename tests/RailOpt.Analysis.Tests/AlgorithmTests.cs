@@ -3,11 +3,15 @@ using RailOpt.Analysis.DatasetGeneration;
 using RailOpt.Analysis.Optimization;
 using RailOpt.Analysis.Selection;
 using RailOpt.Analysis.Sorting;
+using Xunit.Abstractions;
 
 namespace RailOpt.Analysis.Tests;
 
 public class AlgorithmTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public AlgorithmTests(ITestOutputHelper output) => _output = output;
     [Theory]
     [InlineData(SortingAlgorithmType.MergeSort)]
     [InlineData(SortingAlgorithmType.RandomizedQuickSort)]
@@ -138,5 +142,42 @@ public class AlgorithmTests
         Assert.True(res.VerifiedMatch);
         Assert.Equal(500, res.DatasetSize);
         Assert.Equal(25, res.K);
+    }
+
+    [Fact]
+    public void PracticalExam_LiveMeasurements_ForReport()
+    {
+        var bench = new SortingBenchmarkService();
+        var sortResults = bench.RunSortingBenchmarks(
+            sizes: [100, 1_000, 10_000, 100_000],
+            distributions: [DataDistribution.Random, DataDistribution.AlreadySorted, DataDistribution.ReverseSorted, DataDistribution.DuplicateHeavy],
+            warmupIterations: 1,
+            measuredIterations: 3);
+
+        foreach (var r in sortResults)
+        {
+            _output.WriteLine($"SORT|{r.AlgorithmName}|{r.DatasetSize}|{r.Distribution}|{r.AverageMs}|{r.MinMs}|{r.MaxMs}|{r.StdDevMs}|{r.AverageAllocatedBytes}|{r.IsValidSortedOrder}");
+        }
+
+        foreach (var size in new[] { 1_000, 10_000, 100_000 })
+        {
+            var sel = bench.RunSelectionVsFullSort(size, k: 5, useProductDataset: true);
+            _output.WriteLine($"SELECT|{sel.DatasetSize}|{sel.K}|{sel.QuickSelectMs}|{sel.FullMergeSortMs}|{sel.SpeedupRatio}|{sel.SelectedValue}|{sel.MedianValue}|{sel.VerifiedMatch}");
+        }
+
+        var solver = new KnapsackSolver();
+        var items = new List<KnapsackRequest>
+        {
+            new("REQ-101", 2, 180m),
+            new("REQ-102", 4, 340m),
+            new("REQ-103", 3, 270m),
+            new("REQ-104", 5, 420m),
+            new("REQ-105", 1, 95m),
+            new("REQ-106", 6, 510m),
+        };
+        var knap = solver.SolveAndCompare(items, capacity: 10, includeDpTable: true);
+        _output.WriteLine($"KNAPSACK|{knap.Standard2D.MaxRevenue}|{knap.Standard2D.UsedCapacity}|{knap.Standard2D.RemainingCapacity}|{knap.Standard2D.ElapsedMs}|{knap.Standard2D.AllocatedBytes}|{knap.Optimized1DElapsedMs}|{knap.Optimized1DAllocatedBytes}|{knap.ResultsMatch}");
+        _output.WriteLine("SELECTED|" + string.Join(", ", knap.Standard2D.SelectedRequests.Select(x => $"{x.RequestId}(w={x.SeatsRequired},p={x.ExpectedRevenue})")));
+        Assert.True(knap.ResultsMatch);
     }
 }

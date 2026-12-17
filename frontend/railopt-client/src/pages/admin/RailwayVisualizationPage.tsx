@@ -2,15 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import L from 'leaflet';
 import { motion } from 'framer-motion';
-import {
-  FastForward,
-  Pause,
-  Play,
-  RotateCcw,
-  SkipBack,
-  SkipForward,
-  Train as TrainIcon,
-} from 'lucide-react';
 import { apiFetch } from '../../services/apiClient';
 import type {
   MapRoute,
@@ -56,6 +47,17 @@ function saveSimulationHistory(entry: SimulationHistoryEntry) {
   }
 }
 
+function createTrainDivIcon(trainNumber: string) {
+  return L.divIcon({
+    className: 'railopt-train-marker',
+    html: `<div style="display:flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:9999px;background:#f59e0b;border:3px solid #ffffff;box-shadow:0 0 0 4px rgba(245,158,11,0.35),0 4px 12px rgba(0,0,0,0.4);color:#0f172a;font-size:15px;">
+      <i class="fa-solid fa-train"></i>
+    </div>`,
+    iconSize: [34, 34],
+    iconAnchor: [17, 17],
+  });
+}
+
 export function RailwayVisualizationPage() {
   const { data: stations = [], isLoading: stLoading } = useQuery({
     queryKey: ['viz-stations'],
@@ -74,6 +76,7 @@ export function RailwayVisualizationPage() {
   const [sortAlgorithm, setSortAlgorithm] = useState<'MergeSort' | 'RandomizedQuickSort'>('MergeSort');
   const [sortCriterion, setSortCriterion] = useState<string>('LowestPrice');
   const [speed, setSpeed] = useState<number>(1);
+  const [followTrain, setFollowTrain] = useState<boolean>(true);
 
   const [stage, setStage] = useState<number>(1);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -81,14 +84,18 @@ export function RailwayVisualizationPage() {
   const [sortEventIndex, setSortEventIndex] = useState<number>(0);
   const [selectedTripId, setSelectedTripId] = useState<number | null>(null);
   const [timeline, setTimeline] = useState<TripSimulationTimeline | null>(null);
-  const [trainProgress, setTrainProgress] = useState<number>(0); // 0..1 along stops
+  const [trainProgress, setTrainProgress] = useState<number>(0);
   const [loadingSim, setLoadingSim] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
-  const layerGroupRef = useRef<L.LayerGroup | null>(null);
-  const trainMarkerRef = useRef<L.CircleMarker | null>(null);
+  const routesLayerRef = useRef<L.LayerGroup | null>(null);
+  const stationsLayerRef = useRef<L.LayerGroup | null>(null);
+  const trainLayerRef = useRef<L.LayerGroup | null>(null);
+  const trainMarkerRef = useRef<L.Marker | null>(null);
+  const focusedCorridorKeyRef = useRef<string | null>(null);
+  const zoomedToTrainRef = useRef<boolean>(false);
 
   const mappableStations = useMemo(() => stations.filter((s) => s.hasCoordinates), [stations]);
 
@@ -101,40 +108,52 @@ export function RailwayVisualizationPage() {
     }
   }, [mappableStations, sourceId]);
 
-  // Initialize Leaflet Map once
+  // 1. Initialize Leaflet Map once with smooth zoom & fixed geographic projection
   useEffect(() => {
     if (!mapContainerRef.current || mapRef.current) return;
     const map = L.map(mapContainerRef.current, {
       center: [27.8, 30.8],
       zoom: 6,
+      minZoom: 5,
+      maxZoom: 16,
+      zoomSnap: 0.5,
       scrollWheelZoom: true,
     });
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; OpenStreetMap contributors | Schematic station-to-station rail segments',
+      attribution: '&copy; OpenStreetMap contributors | Verified station coordinates',
       maxZoom: 18,
     }).addTo(map);
-    layerGroupRef.current = L.layerGroup().addTo(map);
+
+    routesLayerRef.current = L.layerGroup().addTo(map);
+    stationsLayerRef.current = L.layerGroup().addTo(map);
+    trainLayerRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
+
+    // Pause auto-follow if the user manually drags the map
+    map.on('dragstart', () => setFollowTrain(false));
 
     return () => {
       map.remove();
       mapRef.current = null;
-      layerGroupRef.current = null;
+      routesLayerRef.current = null;
+      stationsLayerRef.current = null;
+      trainLayerRef.current = null;
+      trainMarkerRef.current = null;
     };
   }, [stLoading, rtLoading]);
 
-  // Render stations, routes, and stage highlights on Leaflet map
+  // 2. Render static/highlighted routes & stations ONLY when topology or stage changes (NEVER on trainProgress!)
   useEffect(() => {
     const map = mapRef.current;
-    const group = layerGroupRef.current;
-    if (!map || !group) return;
+    const routesLayer = routesLayerRef.current;
+    const stationsLayer = stationsLayerRef.current;
+    if (!map || !routesLayer || !stationsLayer) return;
 
-    group.clearLayers();
-    trainMarkerRef.current = null;
+    routesLayer.clearLayers();
+    stationsLayer.clearLayers();
 
     const matchingSet = new Set(simInit?.matchingRouteIds ?? []);
 
-    // Draw routes (schematic station-to-station segments)
     routes.forEach((route) => {
       const coords = route.stops
         .filter((s) => s.latitude != null && s.longitude != null)
@@ -142,19 +161,25 @@ export function RailwayVisualizationPage() {
       if (coords.length < 2) return;
 
       const isMatch = matchingSet.has(route.id);
+      const isSelectedTripRoute = timeline && route.id === timeline.routeId && stage >= 8;
       const highlightActive = stage >= 3 && simInit != null;
 
       L.polyline(coords, {
-        color: highlightActive ? (isMatch ? '#2563eb' : '#94a3b8') : '#64748b',
-        weight: highlightActive ? (isMatch ? 4 : 1.5) : 2,
-        opacity: highlightActive ? (isMatch ? 0.9 : 0.25) : 0.45,
+        color: isSelectedTripRoute
+          ? '#f59e0b'
+          : highlightActive
+          ? isMatch
+            ? '#2563eb'
+            : '#94a3b8'
+          : '#64748b',
+        weight: isSelectedTripRoute ? 5 : highlightActive ? (isMatch ? 4 : 1.5) : 2,
+        opacity: isSelectedTripRoute ? 0.95 : highlightActive ? (isMatch ? 0.85 : 0.22) : 0.45,
         dashArray: highlightActive && !isMatch ? '4 6' : undefined,
       })
         .bindTooltip(`${route.code}: ${route.name} (${route.totalDistanceKm} km — schematic segment)`)
-        .addTo(group);
+        .addTo(routesLayer);
     });
 
-    // Draw station markers
     mappableStations.forEach((st) => {
       const isSource = stage >= 2 && st.id === sourceId;
       const isDest = stage >= 2 && st.id === destId;
@@ -168,7 +193,7 @@ export function RailwayVisualizationPage() {
         weight: 2,
         fillColor: color,
         fillOpacity: 0.95,
-      }).addTo(group);
+      }).addTo(stationsLayer);
 
       const roleTag = isSource ? ' [SOURCE]' : isDest ? ' [DESTINATION]' : '';
       marker.bindTooltip(`${st.name} (${st.code})${roleTag}`, {
@@ -177,41 +202,83 @@ export function RailwayVisualizationPage() {
       });
     });
 
-    // Stage 4: Smoothly zoom/fit selected corridor
+    // Stage 4: One-shot smooth focus on the selected corridor (never overrides subsequent manual zoom!)
     if (stage >= 4 && simInit?.sourceStation.latitude && simInit?.destinationStation.latitude) {
-      const bounds = L.latLngBounds(
-        [simInit.sourceStation.latitude, simInit.sourceStation.longitude!],
-        [simInit.destinationStation.latitude, simInit.destinationStation.longitude!]
-      );
-      map.flyToBounds(bounds.pad(0.25), { duration: 0.8, maxZoom: 10 });
-    }
-
-    // Stage 8/9: Position active simulated train marker along timeline stops
-    if (stage >= 8 && timeline && timeline.stops.length >= 2) {
-      const validStops = timeline.stops.filter((s) => s.latitude != null && s.longitude != null);
-      if (validStops.length >= 2) {
-        const scaled = trainProgress * (validStops.length - 1);
-        const idx = Math.min(validStops.length - 2, Math.floor(scaled));
-        const frac = scaled - idx;
-        const a = validStops[idx];
-        const b = validStops[idx + 1];
-        const lat = a.latitude! + (b.latitude! - a.latitude!) * frac;
-        const lng = a.longitude! + (b.longitude! - a.longitude!) * frac;
-
-        trainMarkerRef.current = L.circleMarker([lat, lng], {
-          radius: 10,
-          color: '#fef08a',
-          weight: 3,
-          fillColor: '#f59e0b',
-          fillOpacity: 1,
-        })
-          .bindTooltip(`Train ${timeline.trainNumber} (${Math.round(trainProgress * 100)}%)`, { permanent: true, direction: 'right' })
-          .addTo(group);
+      const corridorKey = `${simInit.sourceStation.id}-${simInit.destinationStation.id}`;
+      if (focusedCorridorKeyRef.current !== corridorKey) {
+        focusedCorridorKeyRef.current = corridorKey;
+        const bounds = L.latLngBounds(
+          [simInit.sourceStation.latitude, simInit.sourceStation.longitude!],
+          [simInit.destinationStation.latitude, simInit.destinationStation.longitude!]
+        );
+        map.flyToBounds(bounds.pad(0.25), { duration: 0.8, maxZoom: 9.5 });
       }
     }
-  }, [routes, mappableStations, sourceId, destId, stage, simInit, timeline, trainProgress]);
+  }, [routes, mappableStations, sourceId, destId, stage, simInit, timeline]);
 
-  // Deterministic animation clock for stages, sorting events, and train movement
+  // Compute current moving train coordinates
+  const currentTrainCoords = useMemo<[number, number] | null>(() => {
+    if (stage < 8 || !timeline || timeline.stops.length < 2) return null;
+    const validStops = timeline.stops.filter((s) => s.latitude != null && s.longitude != null);
+    if (validStops.length < 2) return null;
+    const scaled = trainProgress * (validStops.length - 1);
+    const idx = Math.min(validStops.length - 2, Math.floor(scaled));
+    const frac = scaled - idx;
+    const a = validStops[idx];
+    const b = validStops[idx + 1];
+    return [a.latitude! + (b.latitude! - a.latitude!) * frac, a.longitude! + (b.longitude! - a.longitude!) * frac];
+  }, [stage, timeline, trainProgress]);
+
+  // 3. Smoothly update ONLY the moving train marker & optionally follow/zoom without touching route lines!
+  useEffect(() => {
+    const map = mapRef.current;
+    const trainLayer = trainLayerRef.current;
+    if (!map || !trainLayer) return;
+
+    if (!currentTrainCoords || !timeline) {
+      trainLayer.clearLayers();
+      trainMarkerRef.current = null;
+      zoomedToTrainRef.current = false;
+      return;
+    }
+
+    const [lat, lng] = currentTrainCoords;
+
+    if (!trainMarkerRef.current) {
+      const marker = L.marker([lat, lng], {
+        icon: createTrainDivIcon(timeline.trainNumber),
+        zIndexOffset: 1000,
+      })
+        .bindTooltip(`Train ${timeline.trainNumber} (${Math.round(trainProgress * 100)}%)`, {
+          permanent: true,
+          direction: 'right',
+          offset: [16, 0],
+        })
+        .addTo(trainLayer);
+      trainMarkerRef.current = marker;
+    } else {
+      trainMarkerRef.current.setLatLng([lat, lng]);
+      trainMarkerRef.current.setTooltipContent(`Train ${timeline.trainNumber} (${Math.round(trainProgress * 100)}%)`);
+    }
+
+    // Initial zoom-in on the moving train when entering Stage 8, then smoothly pan at user's chosen zoom level!
+    if (followTrain) {
+      if (!zoomedToTrainRef.current) {
+        zoomedToTrainRef.current = true;
+        map.flyTo([lat, lng], Math.max(map.getZoom(), 9.5), { duration: 0.7 });
+      } else {
+        map.panTo([lat, lng], { animate: true, duration: 0.25, noMoveStart: true });
+      }
+    }
+  }, [currentTrainCoords, timeline, trainProgress, followTrain]);
+
+  const zoomToMovingTrain = () => {
+    if (!mapRef.current || !currentTrainCoords) return;
+    setFollowTrain(true);
+    mapRef.current.flyTo(currentTrainCoords, Math.max(mapRef.current.getZoom(), 11), { duration: 0.6 });
+  };
+
+  // Deterministic animation clock
   useEffect(() => {
     if (!isPlaying) return;
     const intervalMs = Math.max(120, Math.round(700 / speed));
@@ -226,7 +293,7 @@ export function RailwayVisualizationPage() {
         }
       } else if (stage >= 8 && timeline) {
         setTrainProgress((p) => {
-          const next = p + 0.04 * speed;
+          const next = p + 0.03 * speed;
           if (next >= 1) {
             setIsPlaying(false);
             setStage(9);
@@ -243,6 +310,9 @@ export function RailwayVisualizationPage() {
     setError(null);
     setLoadingSim(true);
     setIsPlaying(false);
+    focusedCorridorKeyRef.current = null;
+    zoomedToTrainRef.current = false;
+    setFollowTrain(true);
     try {
       const res = await apiFetch<SimulationInitResult>('/api/visualization/simulation/initialize', {
         method: 'POST',
@@ -293,6 +363,8 @@ export function RailwayVisualizationPage() {
   const selectTripForMovement = async (tripId: number) => {
     setSelectedTripId(tripId);
     setTrainProgress(0);
+    zoomedToTrainRef.current = false;
+    setFollowTrain(true);
     const tl = await apiFetch<TripSimulationTimeline>(`/api/visualization/simulation/trip/${tripId}`);
     setTimeline(tl);
     setStage(8);
@@ -305,10 +377,11 @@ export function RailwayVisualizationPage() {
     setTrainProgress(0);
     setSimInit(null);
     setTimeline(null);
+    focusedCorridorKeyRef.current = null;
+    zoomedToTrainRef.current = false;
     mapRef.current?.setView([27.8, 30.8], 6);
   };
 
-  // Current train stop index & synchronized segment seat availability
   const currentStopInfo = useMemo(() => {
     if (!timeline || timeline.stops.length === 0) return null;
     const maxIdx = timeline.stops.length - 1;
@@ -326,9 +399,12 @@ export function RailwayVisualizationPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Interactive Egypt Railway Map &amp; Staged Simulation</h1>
+          <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
+            <i className="fa-solid fa-map-location-dot text-blue-600" />
+            Interactive Egypt Railway Map &amp; Staged Simulation
+          </h1>
           <p className="text-xs text-slate-500">
-            Read-Only Simulation Mode — uses real SQL Server routes, trips, backend sorting, and segment reservations without mutating live bookings.
+            Read-Only Simulation Mode — zoom in/out freely at any time without distorting coordinates or route alignment.
           </p>
         </div>
         <Badge variant="blue">{STAGE_LABELS[stage]}</Badge>
@@ -381,8 +457,8 @@ export function RailwayVisualizationPage() {
         </div>
 
         <div className="mt-4 flex flex-wrap items-center gap-2">
-          <button type="button" disabled={loadingSim} onClick={initializeSimulation} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 disabled:opacity-60">
-            <Play className="w-4 h-4" /> {loadingSim ? 'Initializing...' : 'Run Simulation'}
+          <button type="button" disabled={loadingSim} onClick={initializeSimulation} className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 disabled:opacity-60">
+            <i className="fa-solid fa-play" /> {loadingSim ? 'Initializing...' : 'Run Simulation'}
           </button>
 
           <button
@@ -391,24 +467,40 @@ export function RailwayVisualizationPage() {
             onClick={() => setIsPlaying((p) => !p)}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-sm disabled:opacity-40"
           >
-            {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+            <i className={`fa-solid ${isPlaying ? 'fa-pause' : 'fa-play'}`} />
             {isPlaying ? 'Pause' : 'Resume'}
           </button>
 
-          <button type="button" disabled={stage <= 1} onClick={() => setStage((s) => Math.max(1, s - 1))} className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-sm disabled:opacity-40">
-            <SkipBack className="w-4 h-4" /> Step Back
+          <button type="button" disabled={stage <= 1} onClick={() => setStage((s) => Math.max(1, s - 1))} className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-sm disabled:opacity-40">
+            <i className="fa-solid fa-backward-step" /> Back
           </button>
 
-          <button type="button" disabled={!simInit || stage >= 9} onClick={() => setStage((s) => Math.min(9, s + 1))} className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-sm disabled:opacity-40">
-            <SkipForward className="w-4 h-4" /> Step Forward
+          <button type="button" disabled={!simInit || stage >= 9} onClick={() => setStage((s) => Math.min(9, s + 1))} className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-sm disabled:opacity-40">
+            <i className="fa-solid fa-forward-step" /> Next
           </button>
 
-          <button type="button" onClick={resetSimulation} className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-sm">
-            <RotateCcw className="w-4 h-4" /> Reset
+          <button type="button" onClick={resetSimulation} className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-sm">
+            <i className="fa-solid fa-rotate-left" /> Reset
           </button>
+
+          {/* Moving Train Camera Controls */}
+          <div className="flex items-center gap-2 ml-2 pl-2 border-l border-slate-200 dark:border-slate-700">
+            <button
+              type="button"
+              disabled={!currentTrainCoords}
+              onClick={zoomToMovingTrain}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-amber-500 text-slate-950 text-xs font-semibold hover:bg-amber-400 disabled:opacity-40"
+            >
+              <i className="fa-solid fa-crosshairs" /> Zoom to Train
+            </button>
+            <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer select-none">
+              <input type="checkbox" checked={followTrain} onChange={(e) => setFollowTrain(e.target.checked)} />
+              <span>Auto-Follow Train</span>
+            </label>
+          </div>
 
           <div className="flex items-center gap-1.5 ml-auto text-xs">
-            <FastForward className="w-4 h-4 text-slate-500" />
+            <i className="fa-solid fa-gauge-high text-slate-500" />
             <span>Speed:</span>
             {[0.5, 1, 2, 4].map((sp) => (
               <button
@@ -428,13 +520,31 @@ export function RailwayVisualizationPage() {
 
       {/* Map + Side Panel */}
       <div className="grid lg:grid-cols-3 gap-5">
-        <Card title="Egypt Railway Network (OpenStreetMap + Leaflet)" subtitle={`${mappableStations.length} verified stations · Schematic station-to-station segments`} className="lg:col-span-2">
-          <div ref={mapContainerRef} className="h-[460px] w-full rounded-lg overflow-hidden border border-slate-200 dark:border-slate-800" />
-          <div className="mt-2 flex flex-wrap gap-4 text-xs text-slate-500">
-            <span className="flex items-center gap-1"><span className="w-3 h-3 rounded-full bg-emerald-600 inline-block" /> Source Station</span>
-            <span className="flex items-center gap-1"><span className="w-3 h-3 rounded-full bg-rose-600 inline-block" /> Destination Station</span>
-            <span className="flex items-center gap-1"><span className="w-4 h-1 bg-blue-600 inline-block" /> Matching Route</span>
-            <span className="flex items-center gap-1"><span className="w-3 h-3 rounded-full bg-amber-500 inline-block" /> Simulated Train</span>
+        <Card
+          title="Egypt Railway Network (OpenStreetMap + Leaflet)"
+          subtitle={`${mappableStations.length} verified stations · Zoom freely with mouse wheel or +/- buttons`}
+          actions={
+            <div className="flex items-center gap-1">
+              <button type="button" onClick={() => mapRef.current?.zoomIn()} className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-xs hover:bg-slate-100 dark:hover:bg-slate-800" title="Zoom In">
+                <i className="fa-solid fa-magnifying-glass-plus" />
+              </button>
+              <button type="button" onClick={() => mapRef.current?.zoomOut()} className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-xs hover:bg-slate-100 dark:hover:bg-slate-800" title="Zoom Out">
+                <i className="fa-solid fa-magnifying-glass-minus" />
+              </button>
+              <button type="button" onClick={() => mapRef.current?.setView([27.8, 30.8], 6)} className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-xs hover:bg-slate-100 dark:hover:bg-slate-800" title="Reset Egypt View">
+                <i className="fa-solid fa-expand" />
+              </button>
+            </div>
+          }
+          className="lg:col-span-2"
+        >
+          <div ref={mapContainerRef} className="h-[480px] w-full rounded-lg overflow-hidden border border-slate-200 dark:border-slate-800" />
+          <div className="mt-2.5 flex flex-wrap gap-4 text-xs text-slate-500">
+            <span className="flex items-center gap-1.5"><span className="w-3 h-3 rounded-full bg-emerald-600 inline-block" /> Source Station</span>
+            <span className="flex items-center gap-1.5"><span className="w-3 h-3 rounded-full bg-rose-600 inline-block" /> Destination Station</span>
+            <span className="flex items-center gap-1.5"><span className="w-4 h-1 bg-blue-600 inline-block" /> Matching Route</span>
+            <span className="flex items-center gap-1.5"><span className="w-4 h-1 bg-amber-500 inline-block" /> Active Simulated Route</span>
+            <span className="flex items-center gap-1.5"><i className="fa-solid fa-train text-amber-500" /> Moving Train</span>
           </div>
         </Card>
 
@@ -466,7 +576,7 @@ export function RailwayVisualizationPage() {
                 )}
 
                 {stage >= 6 && (
-                  <div className="space-y-1.5 max-h-72 overflow-y-auto">
+                  <div className="space-y-1.5 max-h-80 overflow-y-auto">
                     {(stage >= 7 ? simInit.sortedTrips : simInit.originalTrips).slice(0, 15).map((t) => (
                       <motion.button
                         key={t.trainTripId}
@@ -480,7 +590,7 @@ export function RailwayVisualizationPage() {
                         }`}
                       >
                         <div className="flex justify-between font-semibold">
-                          <span className="flex items-center gap-1"><TrainIcon className="w-3.5 h-3.5 text-blue-600" /> {t.trainNumber}</span>
+                          <span className="flex items-center gap-1.5"><i className="fa-solid fa-train text-blue-600" /> {t.trainNumber}</span>
                           <span>{t.ticketPrice.toFixed(2)} EGP</span>
                         </div>
                         <div className="text-slate-500 mt-0.5 flex justify-between">
@@ -560,7 +670,6 @@ export function RailwayVisualizationPage() {
                     <div className="flex flex-wrap gap-1">
                       {cSeats.map((seat) => {
                         const seatRes = timeline.activeReservations.filter((r) => r.seatId === seat.seatId);
-                        // Interval overlap with current segment [curSeq, curSeq + 1)
                         const occupiedNow = seatRes.some((r) => r.startSequence < curSeq + 1 && curSeq < r.endSequence);
                         const releasedEarlier = !occupiedNow && seatRes.some((r) => r.endSequence <= curSeq);
 
