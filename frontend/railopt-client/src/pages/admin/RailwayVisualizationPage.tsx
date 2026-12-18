@@ -87,6 +87,11 @@ export function RailwayVisualizationPage() {
   const [trainProgress, setTrainProgress] = useState<number>(0);
   const [loadingSim, setLoadingSim] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [simExtraReservations, setSimExtraReservations] = useState<TripSimulationTimeline['activeReservations']>([]);
+  const [simFromSeq, setSimFromSeq] = useState<number>(1);
+  const [simToSeq, setSimToSeq] = useState<number>(2);
+  const [simAddCount, setSimAddCount] = useState<number>(8);
+  const [simSeatNotice, setSimSeatNotice] = useState<string | null>(null);
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -348,9 +353,14 @@ export function RailwayVisualizationPage() {
         setSelectedTripId(firstId);
         const tl = await apiFetch<TripSimulationTimeline>(`/api/visualization/simulation/trip/${firstId}`);
         setTimeline(tl);
+        setSimExtraReservations([]);
+        setSimFromSeq(1);
+        setSimToSeq(Math.min(2, tl.stops.length));
+        setSimSeatNotice(null);
       } else {
         setSelectedTripId(null);
         setTimeline(null);
+        setSimExtraReservations([]);
       }
       setIsPlaying(true);
     } catch (e) {
@@ -367,7 +377,65 @@ export function RailwayVisualizationPage() {
     setFollowTrain(true);
     const tl = await apiFetch<TripSimulationTimeline>(`/api/visualization/simulation/trip/${tripId}`);
     setTimeline(tl);
+    setSimExtraReservations([]);
+    setSimFromSeq(1);
+    setSimToSeq(Math.min(2, tl.stops.length));
+    setSimSeatNotice(null);
     setStage(8);
+  };
+
+  const refreshTimelineFromDb = async () => {
+    if (!selectedTripId) return;
+    const tl = await apiFetch<TripSimulationTimeline>(`/api/visualization/simulation/trip/${selectedTripId}`);
+    setTimeline(tl);
+    setSimSeatNotice(`Synced live reservations from SQL Server (${tl.activeReservations.length} active DB segment reservations).`);
+  };
+
+  const handleAddSimulatedSeats = () => {
+    if (!timeline) return;
+    setSimSeatNotice(null);
+    if (simFromSeq >= simToSeq) {
+      setSimSeatNotice('Boarding stop must come before destination stop.');
+      return;
+    }
+    const combined = [...timeline.activeReservations, ...simExtraReservations];
+    const unavailableIds = new Set(
+      combined
+        .filter((r) => r.startSequence < simToSeq && simFromSeq < r.endSequence)
+        .map((r) => r.seatId)
+    );
+    const freeSeats = timeline.seats
+      .filter((s) => !unavailableIds.has(s.seatId))
+      .sort((a, b) => a.seatNumber - b.seatNumber)
+      .slice(0, simAddCount);
+
+    if (freeSeats.length < simAddCount) {
+      setSimSeatNotice(`Only ${freeSeats.length} seat(s) free on segment [${simFromSeq}, ${simToSeq}).`);
+      return;
+    }
+
+    const added = freeSeats.map((s) => ({
+      seatId: s.seatId,
+      seatNumber: s.seatNumber,
+      carriageNumber: s.carriageNumber,
+      startSequence: simFromSeq,
+      endSequence: simToSeq,
+    }));
+    setSimExtraReservations((prev) => [...prev, ...added]);
+    const fromName = timeline.stops.find((s) => s.sequence === simFromSeq)?.stationName ?? `Stop #${simFromSeq}`;
+    const toName = timeline.stops.find((s) => s.sequence === simToSeq)?.stationName ?? `Stop #${simToSeq}`;
+    setSimSeatNotice(
+      `Simulated +${added.length} First-K seats (#${added[0].seatNumber}..#${added[added.length - 1].seatNumber}) boarding at ${fromName} (#${simFromSeq}) and alighting at ${toName} (#${simToSeq}).`
+    );
+  };
+
+  const applyDemoPreset = (fromCode: string, toCode: string) => {
+    const src = mappableStations.find((s) => s.code === fromCode);
+    const dst = mappableStations.find((s) => s.code === toCode);
+    if (src && dst) {
+      setSourceId(src.id);
+      setDestId(dst.id);
+    }
   };
 
   const resetSimulation = () => {
@@ -454,6 +522,19 @@ export function RailwayVisualizationPage() {
               <option value="MostAvailableSeats">Most Available Seats</option>
             </select>
           </div>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+          <span className="font-semibold"><i className="fa-solid fa-star text-amber-500 mr-1" /> High-Density Demo Corridors:</span>
+          <button type="button" onClick={() => applyDemoPreset('CAI', 'ALX')} className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-blue-100 dark:hover:bg-blue-900/50 text-slate-700 dark:text-slate-200">
+            Cairo → Alexandria (8 trips)
+          </button>
+          <button type="button" onClick={() => applyDemoPreset('CAI', 'LXR')} className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-blue-100 dark:hover:bg-blue-900/50 text-slate-700 dark:text-slate-200">
+            Cairo → Luxor (6 trips)
+          </button>
+          <button type="button" onClick={() => applyDemoPreset('ALX', 'ASW')} className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-blue-100 dark:hover:bg-blue-900/50 text-slate-700 dark:text-slate-200">
+            Alexandria → Aswan (5 trips)
+          </button>
         </div>
 
         <div className="mt-4 flex flex-wrap items-center gap-2">
@@ -652,48 +733,129 @@ export function RailwayVisualizationPage() {
 
           <Card
             title="Stage 9 — Synchronized Segment Seat Occupancy"
-            subtitle={`Active interval check at station sequence #${currentStopInfo?.currentSequence ?? 1}: reservations ending at or before #${currentStopInfo?.currentSequence ?? 1} are released for subsequent segments (simulation only).`}
+            subtitle={`Live station sequence #${currentStopInfo?.currentSequence ?? 1}: seats board at StartSequence, stay occupied on [Start, End), and release at EndSequence.`}
+            actions={
+              <button
+                type="button"
+                onClick={refreshTimelineFromDb}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <i className="fa-solid fa-arrows-rotate" /> Sync DB
+              </button>
+            }
           >
-            <div className="flex flex-wrap gap-3 text-xs mb-3">
-              <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-emerald-500 inline-block" /> Available</span>
-              <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-rose-500 inline-block" /> Reserved (Active Segment)</span>
-              <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-amber-400 inline-block" /> Released After Earlier Stop</span>
+            {/* Interactive Add Simulated Seats Control */}
+            <div className="mb-3 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2">
+              <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                <i className="fa-solid fa-plus-circle text-blue-600 mr-1" />
+                Add Simulated Seats to Segment (Simulation Only — Does Not Modify Live DB)
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <select value={simFromSeq} onChange={(e) => setSimFromSeq(Number(e.target.value))} className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1">
+                  {timeline.stops.slice(0, -1).map((s) => (
+                    <option key={s.sequence} value={s.sequence}>From #{s.sequence} {s.stationCode}</option>
+                  ))}
+                </select>
+                <select value={simToSeq} onChange={(e) => setSimToSeq(Number(e.target.value))} className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1">
+                  {timeline.stops.slice(1).map((s) => (
+                    <option key={s.sequence} value={s.sequence}>To #{s.sequence} {s.stationCode}</option>
+                  ))}
+                </select>
+                <input type="number" min={1} max={30} value={simAddCount} onChange={(e) => setSimAddCount(Number(e.target.value))} className="w-16 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1" />
+                <button type="button" onClick={handleAddSimulatedSeats} className="px-3 py-1 rounded bg-blue-600 text-white font-semibold hover:bg-blue-700">
+                  + Reserve Seats
+                </button>
+              </div>
+              {simSeatNotice && <div className="text-[11px] text-blue-700 dark:text-blue-300">{simSeatNotice}</div>}
             </div>
 
-            <div className="space-y-3 max-h-64 overflow-y-auto">
-              {[...new Set(timeline.seats.map((s) => s.carriageNumber))].map((cNum) => {
-                const cSeats = timeline.seats.filter((s) => s.carriageNumber === cNum);
-                const curSeq = currentStopInfo?.currentSequence ?? 1;
-                return (
-                  <div key={cNum} className="rounded border border-slate-200 dark:border-slate-800 p-2.5">
-                    <div className="text-xs font-semibold mb-1.5">Carriage {cNum}</div>
-                    <div className="flex flex-wrap gap-1">
-                      {cSeats.map((seat) => {
-                        const seatRes = timeline.activeReservations.filter((r) => r.seatId === seat.seatId);
-                        const occupiedNow = seatRes.some((r) => r.startSequence < curSeq + 1 && curSeq < r.endSequence);
-                        const releasedEarlier = !occupiedNow && seatRes.some((r) => r.endSequence <= curSeq);
+            {(() => {
+              const allRes = [...timeline.activeReservations, ...simExtraReservations];
+              const curSeq = currentStopInfo?.currentSequence ?? 1;
+              const isFinalStop = curSeq >= timeline.stops.length;
 
-                        const cls = occupiedNow
-                          ? 'bg-rose-600 text-white'
-                          : releasedEarlier
-                          ? 'bg-amber-400 text-slate-950'
-                          : 'bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 border border-emerald-400/50';
+              let boardingCount = 0;
+              let occupiedCount = 0;
+              let alightingCount = 0;
+              let upcomingCount = 0;
 
-                        return (
-                          <span
-                            key={seat.seatId}
-                            title={`Seat #${seat.seatNumber} (Row ${seat.rowNumber}, Col ${seat.columnNumber})`}
-                            className={`px-1.5 py-0.5 rounded font-mono text-[10px] ${cls}`}
-                          >
-                            #{seat.seatNumber}
-                          </span>
-                        );
-                      })}
-                    </div>
+              timeline.seats.forEach((seat) => {
+                const seatRes = allRes.filter((r) => r.seatId === seat.seatId);
+                const boardingNow = !isFinalStop && seatRes.some((r) => r.startSequence === curSeq);
+                const occupiedNow = !isFinalStop && seatRes.some((r) => r.startSequence <= curSeq && curSeq < r.endSequence);
+                const alightingNow = seatRes.some((r) => r.endSequence === curSeq);
+                const upcomingLater = !occupiedNow && seatRes.some((r) => r.startSequence > curSeq);
+
+                if (boardingNow) boardingCount++;
+                if (occupiedNow) occupiedCount++;
+                if (alightingNow) alightingCount++;
+                if (upcomingLater) upcomingCount++;
+              });
+
+              return (
+                <>
+                  <div className="flex flex-wrap gap-2 text-[11px] mb-2.5">
+                    <Badge variant="rose">Occupied Now: {occupiedCount}</Badge>
+                    <Badge variant="blue">Boarding at #{curSeq}: +{boardingCount}</Badge>
+                    <Badge variant="amber">Alighting &amp; Released at #{curSeq}: -{alightingCount}</Badge>
+                    <Badge variant="slate">Upcoming Later: {upcomingCount}</Badge>
                   </div>
-                );
-              })}
-            </div>
+
+                  <div className="flex flex-wrap gap-3 text-[11px] mb-3 text-slate-600 dark:text-slate-400">
+                    <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-indigo-600 inline-block" /> Boarding Now</span>
+                    <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-rose-600 inline-block" /> Occupied</span>
+                    <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-amber-400 inline-block" /> Alighted / Released</span>
+                    <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-sky-200 border border-sky-500 inline-block" /> Upcoming Boarding</span>
+                    <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-emerald-500/30 border border-emerald-500 inline-block" /> Available</span>
+                  </div>
+
+                  <div className="space-y-3 max-h-64 overflow-y-auto">
+                    {[...new Set(timeline.seats.map((s) => s.carriageNumber))].map((cNum) => {
+                      const cSeats = timeline.seats.filter((s) => s.carriageNumber === cNum);
+                      return (
+                        <div key={cNum} className="rounded border border-slate-200 dark:border-slate-800 p-2.5">
+                          <div className="text-xs font-semibold mb-1.5">Carriage {cNum}</div>
+                          <div className="flex flex-wrap gap-1">
+                            {cSeats.map((seat) => {
+                              const seatRes = allRes.filter((r) => r.seatId === seat.seatId);
+                              const boardingNow = !isFinalStop && seatRes.some((r) => r.startSequence === curSeq);
+                              const occupiedNow = !isFinalStop && seatRes.some((r) => r.startSequence <= curSeq && curSeq < r.endSequence);
+                              const alightingHere = !occupiedNow && seatRes.some((r) => r.endSequence === curSeq);
+                              const releasedEarlier = !occupiedNow && !alightingHere && seatRes.some((r) => r.endSequence < curSeq);
+                              const upcomingLater = !occupiedNow && !alightingHere && seatRes.some((r) => r.startSequence > curSeq);
+
+                              const segLabel = seatRes.map((r) => `[#${r.startSequence}→#${r.endSequence})`).join(', ');
+
+                              const cls = boardingNow
+                                ? 'bg-indigo-600 text-white ring-2 ring-indigo-300 font-bold'
+                                : occupiedNow
+                                ? 'bg-rose-600 text-white'
+                                : alightingHere
+                                ? 'bg-amber-400 text-slate-950 ring-2 ring-amber-200 font-bold'
+                                : upcomingLater
+                                ? 'bg-sky-100 dark:bg-sky-950/60 text-sky-800 dark:text-sky-200 border border-sky-400'
+                                : releasedEarlier
+                                ? 'bg-amber-100 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-300'
+                                : 'bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 border border-emerald-400/50';
+
+                              return (
+                                <span
+                                  key={seat.seatId}
+                                  title={`Seat #${seat.seatNumber} (Row ${seat.rowNumber}, Col ${seat.columnNumber})${segLabel ? ' | Segments: ' + segLabel : ' | Free'}`}
+                                  className={`px-1.5 py-0.5 rounded font-mono text-[10px] transition-colors ${cls}`}
+                                >
+                                  #{seat.seatNumber}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              );
+            })()}
           </Card>
         </div>
       )}
